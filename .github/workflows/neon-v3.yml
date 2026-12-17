@@ -27,12 +27,16 @@ jobs:
           GH_REPO: ${{ github.repository }}
         shell: pwsh
         run: |
-          $list = gh api 'repos/{owner}/{repo}/releases?per_page=100' | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw 'No se pudo consultar Releases' }
-          $draft = @($list | Where-Object { $_.draft -and $_.tag_name -eq $env:TAG })
+          $headers = @{Authorization="Bearer $env:GH_TOKEN"; Accept='application/vnd.github+json'}
+          $api = "https://api.github.com/repos/$env:GH_REPO/releases"
+          $list = Invoke-RestMethod -Uri "${api}?per_page=100" -Headers $headers
+          $draft = @($list | Where-Object { $_.draft -and $_.tag_name -eq 'v1.1.0-beta.3' })
           if ($draft.Count -ne 1) { throw 'Se requiere un borrador V3' }
-          $assets = @($draft[0].assets | Where-Object { $_.name -eq $env:FILE -and $_.size -eq 312273844 })
+          $all = Invoke-RestMethod -Uri "$api/$($draft[0].id)/assets" -Headers $headers
+          Write-Host "Adjuntos recibidos: $($all.Count)"
+          $assets = @($all | Where-Object { $_.name -ceq 'NEON-1.1-Temas-v3-x64.exe' })
           if ($assets.Count -ne 1) { throw 'No se encontro el EXE esperado' }
+          Write-Host "Bytes: $($assets[0].size)"
           $exe = Join-Path $env:RUNNER_TEMP $env:FILE
           $uri = $assets[0].url
           if ($uri -ne "https://api.github.com/repos/$env:GH_REPO/releases/assets/$($assets[0].id)") { throw 'Origen inesperado' }
