@@ -1,0 +1,95 @@
+name: NEON V3 - Windows
+'on':
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/neon-v3.yml']
+permissions: {}
+concurrency:
+  group: neon-v3-windows
+  cancel-in-progress: false
+env:
+  TAG: v1.1.0-beta.3
+  FILE: NEON-1.1-Temas-v3-x64.exe
+  SHA: '8235279bcc2305519bf863e508a6102d10a6ad0c2a598b75f21ddef888898868'
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/main' && github.repository == 'pececito3010/NEON-Releases'
+    runs-on: windows-2022
+    timeout-minutes: 25
+    # GitHub only exposes unpublished releases to collaborators with push access.
+    permissions:
+      contents: write
+    steps:
+      - name: Descargar solo el EXE del borrador y verificar SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: pwsh
+        run: |
+          $list = gh api 'repos/{owner}/{repo}/releases?per_page=100' | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo consultar Releases' }
+          $draft = @($list | Where-Object { $_.draft -and $_.tag_name -eq $env:TAG })
+          if ($draft.Count -ne 1) { throw 'Se requiere un borrador V3' }
+          $assets = @($draft[0].assets | Where-Object { $_.name -eq $env:FILE -and $_.size -eq 312273844 })
+          if ($assets.Count -ne 1) { throw 'No se encontro el EXE esperado' }
+          $exe = Join-Path $env:RUNNER_TEMP $env:FILE
+          $uri = $assets[0].url
+          if ($uri -ne "https://api.github.com/repos/$env:GH_REPO/releases/assets/$($assets[0].id)") { throw 'Origen inesperado' }
+          Invoke-WebRequest -Uri $uri -Headers @{Authorization="Bearer $env:GH_TOKEN"; Accept='application/octet-stream'} -OutFile $exe
+          if ((Get-FileHash $exe).Hash -ne $env:SHA) { throw 'SHA-256 incorrecto' }
+          "Firma V3: $((Get-AuthenticodeSignature $exe).Status)" >> $env:GITHUB_STEP_SUMMARY
+      - name: Instalación, arranque, cierre y actualización
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = Join-Path $env:RUNNER_TEMP 'base.exe'
+          $v3 = Join-Path $env:RUNNER_TEMP $env:FILE
+          Invoke-WebRequest 'https://github.com/pececito3010/NEON-Releases/releases/download/v1.1.0-beta.1/NEON-1.1-X-Interior.1.exe' -OutFile $base
+          if ((Get-FileHash $base).Hash -ne '051ec92af55629c3f758470c7abe363aae2b21e29da9f74440f794c1d8473039') { throw 'Referencia distinta' }
+          function Test-Neon([string]$setup,[string]$scenario,[string]$label) {
+            $root = Join-Path $env:LOCALAPPDATA "NT-$env:GITHUB_RUN_ID-$scenario"
+            New-Item -ItemType Directory -Force -Path $root | Out-Null
+            $dir = Join-Path $root 'app'
+            $env:NEON_PRIVATE_TEST_ROOT = $root
+            $env:NEON_DESKTOP_DATA_DIR = Join-Path $root 'perfil-prueba-privada'
+            $log = Join-Path $env:NEON_DESKTOP_DATA_DIR 'neon-diagnostics.jsonl'
+            $app = Join-Path $dir 'NEON.exe'
+            if ($setup) {
+              $install = Start-Process $setup -ArgumentList ('/S /NOINTEGRATION /D='+$dir) -Wait -PassThru
+              if ($install.ExitCode -ne 0) { throw "Instalador $label fallo $($install.ExitCode)" }
+            }
+            if ($setup -ne $base) {
+              if ((Get-FileHash $app).Hash -ne '066abd4f79b39a2770b9b65409626600a76d78d63438721a39e9873f0f92b4a9') { throw 'Electron distinto' }
+              if ((Get-FileHash (Join-Path $dir 'resources/app.asar')).Hash -ne 'dd7b57d2c32ed2559f046a8fa176478daf85f197fc0da22564646f55d6ab61f6') { throw 'ASAR distinto' }
+            }
+            $skip = 0
+            if (Test-Path $log) { $skip = @(Get-Content $log).Count }
+            $p = Start-Process $app -WorkingDirectory $dir -PassThru
+            $end = (Get-Date).AddSeconds(180)
+            $ok = $false
+            do {
+              Start-Sleep 2
+              $p.Refresh()
+              if (Test-Path $log) {
+                $events = @(Get-Content $log | Select-Object -Skip $skip | ConvertFrom-Json)
+                $err = $events | Where-Object event -eq 'startup-error' | Select-Object -Last 1
+                if ($err) { throw "Fallo $label $($err.code)" }
+                if ($events.event -contains 'postgres-started' -and $events.event -contains 'api-started' -and $events.event -contains 'services-ready' -and $p.MainWindowHandle -ne 0 -and $p.Responding) { $ok = $true; break }
+              }
+              if ($p.HasExited) { throw "Cierre inesperado $label" }
+            } while ((Get-Date) -lt $end)
+            if (!$ok) { throw "Tiempo agotado $label" }
+            Start-Sleep 5
+            $p.Refresh()
+            if ($p.HasExited -or !$p.Responding -or !$p.CloseMainWindow() -or !$p.WaitForExit(60000)) { throw "No se pudo cerrar $label" }
+            $events = @(Get-Content $log | Select-Object -Skip $skip | ConvertFrom-Json)
+            if ($events.event -notcontains 'services-stopped' -or $events.event -contains 'startup-error' -or $events.event -contains 'api-stop-error' -or $p.ExitCode -ne 0) { throw "Cierre incorrecto $label" }
+            "- PASS $label" >> $env:GITHUB_STEP_SUMMARY
+          }
+          Test-Neon $base upgrade 'Referencia del 13 de diciembre'
+          Test-Neon $v3 clean 'V3 limpia'
+          Test-Neon '' clean 'Reapertura V3'
+          Test-Neon $v3 upgrade 'Actualización desde beta.1'
+          Test-Neon '' upgrade 'Reapertura tras actualizar'
+          'Prueba técnica con perfiles sintéticos. No certifica el perfil real, la migración 030 ni la publicación. Canal privado.' >> $env:GITHUB_STEP_SUMMARY
