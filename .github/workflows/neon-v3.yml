@@ -51,8 +51,31 @@ jobs:
           $v3 = Join-Path $env:RUNNER_TEMP $env:FILE
           Invoke-WebRequest 'https://github.com/pececito3010/NEON-Releases/releases/download/v1.1.0-beta.1/NEON-1.1-X-Interior.1.exe' -OutFile $base
           if ((Get-FileHash $base).Hash -ne '051ec92af55629c3f758470c7abe363aae2b21e29da9f74440f794c1d8473039') { throw 'Referencia distinta' }
+          # PostgreSQL must run under a regular Windows account.
+          $name = 'NeonWinTest'
+          $password = ConvertTo-SecureString ('Z7!a'+[guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          $user = New-LocalUser -Name $name -Password $password
+          try {
+            $group = Get-LocalGroup -SID 'S-1-5-32-545'
+            if (!(Get-LocalGroupMember $group.Name | Where-Object SID -eq $user.SID)) { Add-LocalGroupMember -Group $group.Name -Member $user }
+            $cred = [pscredential]::new("$env:COMPUTERNAME\$name",$password)
+            $test = Join-Path $env:PUBLIC "NT-$env:GITHUB_RUN_ID"
+            New-Item -Type Directory -Path $test | Out-Null
+            icacls $test /grant "${name}:(OI)(CI)M"
+            if ($LASTEXITCODE) { throw 'ACL de prueba' }
+            Copy-Item $base,$v3 -Destination $test
+            $script = Join-Path $test 'test.ps1'
+            @'
+          $ErrorActionPreference='Stop'
+          $base = Join-Path $PSScriptRoot 'base.exe'
+          $v3 = Join-Path $PSScriptRoot 'NEON-1.1-Temas-v3-x64.exe'
+          $summary = Join-Path $PSScriptRoot 'result.txt'
+          if ((Get-FileHash $v3).Hash -ne '8235279bcc2305519bf863e508a6102d10a6ad0c2a598b75f21ddef888898868') { throw 'V3 incorrecta' }
+          if ((Get-FileHash $base).Hash -ne '051ec92af55629c3f758470c7abe363aae2b21e29da9f74440f794c1d8473039') { throw 'Referencia incorrecta' }
+          if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Cuenta elevada' }
+          try {
           function Test-Neon([string]$setup,[string]$scenario,[string]$label) {
-            $root = Join-Path $env:LOCALAPPDATA "NT-$env:GITHUB_RUN_ID-$scenario"
+            $root = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "NT-$scenario"
             New-Item -ItemType Directory -Force -Path $root | Out-Null
             $dir = Join-Path $root 'app'
             $env:NEON_PRIVATE_TEST_ROOT = $root
@@ -89,11 +112,27 @@ jobs:
             if ($p.HasExited -or !$p.Responding -or !$p.CloseMainWindow() -or !$p.WaitForExit(60000)) { throw "No se pudo cerrar $label" }
             $events = @(Get-Content $log | Select-Object -Skip $skip | ConvertFrom-Json)
             if ($events.event -notcontains 'services-stopped' -or $events.event -contains 'startup-error' -or $events.event -contains 'api-stop-error' -or $p.ExitCode -ne 0) { throw "Cierre incorrecto $label" }
-            "- PASS $label" >> $env:GITHUB_STEP_SUMMARY
+            "- PASS $label" >> $summary
           }
           Test-Neon $base upgrade 'Referencia del 13 de diciembre'
           Test-Neon $v3 clean 'V3 limpia'
           Test-Neon '' clean 'Reapertura V3'
           Test-Neon $v3 upgrade 'Actualización desde beta.1'
           Test-Neon '' upgrade 'Reapertura tras actualizar'
-          'Prueba técnica con perfiles sintéticos. No certifica el perfil real, la migración 030 ni la publicación. Canal privado.' >> $env:GITHUB_STEP_SUMMARY
+          'Prueba técnica con perfiles sintéticos. No certifica el perfil real, la migración 030 ni la publicación. Canal privado.' >> $summary
+          } catch {
+            "ERROR $($_.Exception.Message)" >> $summary
+            exit 1
+          }
+          exit 0
+          '@ | Set-Content $script
+            $child = Start-Process "$PSHOME\pwsh.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $test -ArgumentList "-NoProfile -NonInteractive -File $script" -PassThru
+            if (!$child.WaitForExit(1200000)) { throw 'Tiempo agotado' }
+            $result = Join-Path $test 'result.txt'
+            if (Test-Path $result) {
+              Get-Content $result | ForEach-Object { Write-Host $_; $_ >> $env:GITHUB_STEP_SUMMARY }
+            }
+            if ($child.ExitCode -ne 0 -or !(Test-Path $result) -or @(Select-String -Path $result -Pattern '^- PASS ').Count -ne 5) { throw 'Pruebas incompletas' }
+          } finally {
+            Remove-LocalUser -SID $user.SID
+          }
