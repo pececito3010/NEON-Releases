@@ -67,6 +67,13 @@ jobs:
             $script = Join-Path $test 'test.ps1'
             @'
           $ErrorActionPreference='Stop'
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $env:USERPROFILE = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+          $env:USERNAME = 'NeonWinTest'
+          $env:LOCALAPPDATA = Join-Path $env:USERPROFILE 'AppData\Local'
+          $env:APPDATA = Join-Path $env:USERPROFILE 'AppData\Roaming'
+          $env:TEMP = $env:TMP = Join-Path $env:LOCALAPPDATA 'Temp'
+          New-Item -Type Directory -Force $env:TEMP | Out-Null
           $base = Join-Path $PSScriptRoot 'base.exe'
           $v3 = Join-Path $PSScriptRoot 'NEON-1.1-Temas-v3-x64.exe'
           $summary = Join-Path $PSScriptRoot 'result.txt'
@@ -75,7 +82,7 @@ jobs:
           if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Cuenta elevada' }
           try {
           function Test-Neon([string]$setup,[string]$scenario,[string]$label) {
-            $root = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "NT-$scenario"
+            $root = Join-Path $PSScriptRoot "NT-$scenario"
             New-Item -ItemType Directory -Force -Path $root | Out-Null
             $dir = Join-Path $root 'app'
             $env:NEON_PRIVATE_TEST_ROOT = $root
@@ -126,7 +133,7 @@ jobs:
           }
           exit 0
           '@ | Set-Content $script
-            $child = Start-Process "$PSHOME\pwsh.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $test -ArgumentList "-NoProfile -NonInteractive -File $script" -PassThru
+            $child = Start-Process "$PSHOME\pwsh.exe" -Credential $cred -LoadUserProfile -UseNewEnvironment -WorkingDirectory $test -ArgumentList "-NoProfile -NonInteractive -File $script" -PassThru
             if (!$child.WaitForExit(1200000)) { throw 'Tiempo agotado' }
             $result = Join-Path $test 'result.txt'
             if (Test-Path $result) {
